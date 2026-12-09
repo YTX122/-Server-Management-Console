@@ -34,6 +34,17 @@ let lastSyncState: {
   reloadMessage: null,
 };
 
+export function isCaddyEngine(): boolean {
+  const env = (process.env.PROXY_ENGINE ?? 'auto').trim().toLowerCase();
+  if (env === 'caddy') return true;
+  if (env === 'nginx') return false;
+  return (
+    process.platform === 'linux' &&
+    fs.existsSync('/etc/caddy/Caddyfile') &&
+    !fs.existsSync('/etc/nginx/nginx.conf')
+  );
+}
+
 export function getNginxSitesDir(): string {
   return process.env.NGINX_SITES_DIR?.trim() || path.join(process.cwd(), 'nginx-sites');
 }
@@ -281,6 +292,66 @@ function renderSharedMapConf(): string {
   ].join('\n');
 }
 
+function toCaddyMaxSize(size: string): string {
+  const m = size.trim().match(/^(\d+)([kKmMgG])?$/);
+  if (!m) return '50MB';
+  const num = m[1];
+  const unit = (m[2] || 'm').toUpperCase();
+  return `${num}${unit}B`;
+}
+
+export function renderProjectCaddyConf(
+  project: ProjectMeta,
+  station: StationMeta,
+): string | null {
+  const mode = resolveEffectiveMode(project);
+  if (mode === 'external' || !project.subdomain) return null;
+
+  const domain = `${project.subdomain}.${station.baseDomain}`;
+  const enabled = project.enabled !== false;
+  const maxBody = toCaddyMaxSize(project.maxBodySize || '50m');
+  const gatewayIp = (process.env.CADDY_GATEWAY_IP || '100.64.0.47').trim();
+  const upTarget = (project.upstream ?? '').replace(/^http:\/\//i, '');
+
+  const lines: string[] = [
+    `${MANAGED_HEADER} — DO NOT EDIT MANUALLY`,
+    `# Project : ${project.name.replace(/[\r\n]/g, ' ')} (${project.id})`,
+    `# Domain  : https://${domain}`,
+    '',
+    `http://${domain} {`,
+    '\trequest_body {',
+    `\t\tmax_size ${maxBody}`,
+    '\t}',
+    `\t@gateway remote_ip ${gatewayIp}`,
+    '\thandle @gateway {',
+  ];
+
+  if (!enabled) {
+    lines.push(
+      '\t\theader Content-Type "text/html; charset=utf-8"',
+      `\t\trespond "<h3>503 · ${escapeHtml(project.name)} 已暂停对外访问</h3>" 503`,
+    );
+  } else if (mode === 'proxy' && upTarget) {
+    lines.push(`\t\treverse_proxy ${upTarget}`);
+  } else if (mode === 'static' && project.staticRoot) {
+    lines.push(`\t\troot * ${project.staticRoot}`);
+    if (project.spaFallback) {
+      lines.push('\t\ttry_files {path} /index.html');
+    }
+    lines.push('\t\tfile_server');
+  }
+
+  lines.push(
+    '\t}',
+    '\thandle {',
+    '\t\trespond "Forbidden" 403',
+    '\t}',
+    '}',
+    '',
+  );
+  return lines.join('\n');
+}
+
 export function renderProjectNginxConf(
   project: ProjectMeta,
   station: StationMeta,
@@ -369,27 +440,32 @@ export function buildGeneratedFiles(
   projects: ProjectMeta[],
   station: StationMeta,
 ): GeneratedNginxFile[] {
-  const files: GeneratedNginxFile[] = [
-    {
-      filename: SHARED_MAP_FILE,
-      projectId: null,
-      projectName: '全局 WebSocket 升级映射',
-      domain: `*.${station.baseDomain}`,
-      mode: 'shared',
-      target: '$orbital_connection_upgrade',
-      enabled: true,
-      content: renderSharedMapConf(),
-    },
-  ];
+  const useCaddy = isCaddyEngine();
+  const files: GeneratedNginxFile[] = useCaddy
+    ? []
+    : [
+        {
+          filename: SHARED_MAP_FILE,
+          projectId: null,
+          projectName: '全局 WebSocket 升级映射',
+          domain: `*.${station.baseDomain}`,
+          mode: 'shared',
+          target: '$orbital_connection_upgrade',
+          enabled: true,
+          content: renderSharedMapConf(),
+        },
+      ];
 
   for (const p of projects) {
-    // 来自服务器已有独立 Nginx 配置文件的项目（managedByStation === false）不重复生成 orbital-*.conf，避免 server_name 冲突
     if (p.managedByStation === false) continue;
-    const content = renderProjectNginxConf(p, station);
+    const content = useCaddy
+      ? renderProjectCaddyConf(p, station)
+      : renderProjectNginxConf(p, station);
     if (!content || !p.subdomain) continue;
     const mode = resolveEffectiveMode(p);
+    const ext = useCaddy ? 'caddy' : 'conf';
     files.push({
-      filename: `orbital-${p.id}.conf`,
+      filename: `orbital-${p.id}.${ext}`,
       projectId: p.id,
       projectName: p.name,
       domain: `${p.subdomain}.${station.baseDomain}`,
@@ -405,7 +481,12 @@ export function buildGeneratedFiles(
 
 function isManagedFile(filePath: string, filename: string): boolean {
   if (filename === SHARED_MAP_FILE) return true;
-  if (!filename.startsWith('orbital-') || !filename.endsWith('.conf')) return false;
+  if (
+    !filename.startsWith('orbital-') ||
+    (!filename.endsWith('.conf') && !filename.endsWith('.caddy'))
+  ) {
+    return false;
+  }
   try {
     const head = fs.readFileSync(filePath, 'utf8').slice(0, 120);
     return head.startsWith(MANAGED_HEADER);
@@ -453,17 +534,17 @@ export async function syncNginxConfigs(
   const nowIso = new Date().toISOString();
   fs.writeFileSync(path.join(sitesDir, STAMP_FILE), `${nowIso}\n`, 'utf8');
 
-  const managedCount = Math.max(0, generated.length - 1);
+  const managedCount = generated.filter((f) => f.projectId !== null).length;
   const serverCfg = loadServerConnection();
 
   try {
-    // 1. 如果已连接远端 SSH / 本机 Linux 服务器，直接把托管配置推送至服务器并执行 nginx -t && reload
-    if (serverCfg.mode !== 'none') {
+    // 1. 若通过远程 SSH 连接另一台服务器，推送配置文件并执行远端热重载
+    if (serverCfg.mode === 'ssh') {
       const remoteMsg = await pushManagedConfigsToRemote(generated);
       lastSyncState = {
         at: nowIso,
         reloadOk: true,
-        reloadMessage: remoteMsg ?? '已同步至服务器 Nginx',
+        reloadMessage: remoteMsg ?? '已同步至远程服务器',
       };
       return {
         ok: true,
@@ -473,15 +554,15 @@ export async function syncNginxConfigs(
       };
     }
 
-    // 2. 否则如果配置了本机 NGINX_RELOAD_CMD，执行本机重载
+    // 2. 若在服务器本机或容器内运行且配置了自定义重载命令
     const reloadCmd = getReloadCmd();
     if (reloadCmd) {
       const { stdout, stderr } = await execAsync(reloadCmd, { timeout: 10_000 });
-      const msg = (stdout || stderr || 'Nginx 校验并重载成功').trim();
+      const msg = (stdout || stderr || '配置校验并重载成功').trim();
       lastSyncState = {
         at: nowIso,
         reloadOk: true,
-        reloadMessage: msg || 'Nginx 校验并重载成功',
+        reloadMessage: msg || '配置校验并重载成功',
       };
       return { ok: true, sitesDir, managedCount, reloadMessage: lastSyncState.reloadMessage };
     }
@@ -489,7 +570,10 @@ export async function syncNginxConfigs(
     lastSyncState = {
       at: nowIso,
       reloadOk: true,
-      reloadMessage: '配置已生成（连接服务器后将自动推送并热重载远端 Nginx）',
+      reloadMessage:
+        serverCfg.mode === 'local'
+          ? '子域名路由已写入挂载目录并触发宿主机自动热重载'
+          : '配置已生成（连接服务器后将自动推送并热重载）',
     };
     return { ok: true, sitesDir, managedCount, reloadMessage: lastSyncState.reloadMessage };
   } catch (err) {

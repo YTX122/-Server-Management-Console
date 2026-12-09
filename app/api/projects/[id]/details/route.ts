@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from 'next/server';
-import { renderProjectNginxConf } from '@/lib/nginx';
+import { isCaddyEngine, renderProjectCaddyConf, renderProjectNginxConf } from '@/lib/nginx';
 import {
   fetchRemoteSnapshot,
   getServerContainerLogs,
@@ -43,13 +43,17 @@ export async function GET(
         nginxContent = await readServerFile(project.serverConfigFile).catch(() => null);
       }
     } else {
-      const rendered = renderProjectNginxConf(project, cfg.station);
+      const useCaddy = isCaddyEngine();
+      const rendered = useCaddy
+        ? renderProjectCaddyConf(project, cfg.station)
+        : renderProjectNginxConf(project, cfg.station);
       if (rendered) {
         const dir =
           serverCfg.mode !== 'none'
             ? serverCfg.remoteSitesDir
             : './nginx-sites';
-        nginxFilePath = `${dir.replace(/\/$/, '')}/orbital-${project.id}.conf`;
+        const ext = useCaddy ? 'caddy' : 'conf';
+        nginxFilePath = `${dir.replace(/\/$/, '')}/orbital-${project.id}.${ext}`;
         nginxContent = rendered;
       }
     }

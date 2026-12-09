@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { exec } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -47,14 +48,23 @@ export function invalidateServerCache(): void {
 
 export function loadServerConnection(): ServerConnectionStored {
   const defaultLocal =
-    process.platform === 'linux' && fs.existsSync('/etc/nginx');
+    process.platform === 'linux' &&
+    (fs.existsSync('/etc/caddy/Caddyfile') ||
+      fs.existsSync('/etc/nginx') ||
+      fs.existsSync('/var/run/docker.sock'));
+  const defaultSitesDir =
+    process.platform === 'linux' &&
+    fs.existsSync('/etc/caddy/Caddyfile') &&
+    !fs.existsSync('/etc/nginx/nginx.conf')
+      ? '/etc/caddy/zzg-sites'
+      : '/etc/nginx/zzg-sites';
   const fallback: ServerConnectionStored = {
     mode: defaultLocal ? 'local' : 'none',
     host: '192.168.2.147',
     port: 22,
     username: 'root',
     authType: 'password',
-    remoteSitesDir: '/etc/nginx/zzg-sites',
+    remoteSitesDir: defaultSitesDir,
     lastScannedAt: null,
   };
 
@@ -455,6 +465,88 @@ export function parseNginxDumpForBaseDomain(
 /* Docker 容器与宿主机实时指标采集                                     */
 /* ------------------------------------------------------------------ */
 
+const DOCKER_SOCK = '/var/run/docker.sock';
+
+function dockerSocketRequest(
+  method: 'GET' | 'POST',
+  apiPath: string,
+  timeoutMs = 8_000,
+): Promise<{ statusCode: number; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { socketPath: DOCKER_SOCK, path: apiPath, method, timeout: timeoutMs },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () =>
+          resolve({ statusCode: res.statusCode ?? 500, body: Buffer.concat(chunks) }),
+        );
+      },
+    );
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy();
+      reject(new Error('Docker socket request timed out'));
+    });
+    req.end();
+  });
+}
+
+async function listContainersViaLocalSocket(): Promise<DockerContainerInfo[] | null> {
+  if (process.platform !== 'linux' || !fs.existsSync(DOCKER_SOCK)) return null;
+  try {
+    const res = await dockerSocketRequest('GET', '/containers/json?all=1');
+    if (res.statusCode !== 200) return null;
+    const arr = JSON.parse(res.body.toString('utf8')) as Array<{
+      Id?: string;
+      Names?: string[];
+      Image?: string;
+      State?: string;
+      Status?: string;
+      Ports?: Array<{ IP?: string; PrivatePort?: number; PublicPort?: number; Type?: string }>;
+      Labels?: Record<string, string>;
+    }>;
+    return arr.map((item) => {
+      const portsStr = (item.Ports ?? [])
+        .map((p) =>
+          p.PublicPort
+            ? `${p.IP || '0.0.0.0'}:${p.PublicPort}->${p.PrivatePort}/${p.Type || 'tcp'}`
+            : `${p.PrivatePort}/${p.Type || 'tcp'}`,
+        )
+        .join(', ');
+      return {
+        id: (item.Id ?? '').slice(0, 12),
+        name: (item.Names?.[0] ?? '').replace(/^\//, ''),
+        image: item.Image ?? '',
+        state: item.State ?? '',
+        status: item.Status ?? '',
+        ports: portsStr,
+        composeProject: item.Labels?.['com.docker.compose.project'],
+        workingDir: item.Labels?.['com.docker.compose.project.working_dir'],
+      };
+    });
+  } catch {
+    return null;
+  }
+}
+
+function stripDockerMultiplexHeaders(buf: Buffer): string {
+  // Docker Engine multiplexed stream: [streamType(1), 0, 0, 0, sizeBE(4), payload...]
+  let offset = 0;
+  const parts: string[] = [];
+  while (offset + 8 <= buf.length) {
+    const type = buf[offset];
+    if (type !== 0 && type !== 1 && type !== 2) {
+      return buf.toString('utf8');
+    }
+    const size = buf.readUInt32BE(offset + 4);
+    if (offset + 8 + size > buf.length) break;
+    parts.push(buf.subarray(offset + 8, offset + 8 + size).toString('utf8'));
+    offset += 8 + size;
+  }
+  return parts.length > 0 ? parts.join('') : buf.toString('utf8');
+}
+
 function parsePublishedPortMap(portsStr: string): Array<{ hostPort: number; containerPort: number }> {
   const results: Array<{ hostPort: number; containerPort: number }> = [];
   if (!portsStr) return results;
@@ -606,6 +698,14 @@ export async function fetchRemoteSnapshot(
       }
     }
 
+    // 若运行在挂载了 /var/run/docker.sock 的容器内（无 docker CLI），直接通过 Unix Socket 读取宿主机容器列表
+    if (containers.length === 0 && cfg.mode === 'local') {
+      const sockContainers = await listContainersViaLocalSocket();
+      if (sockContainers) {
+        containers.push(...sockContainers);
+      }
+    }
+
     const system: SystemLoad = {
       cpu,
       mem,
@@ -668,7 +768,7 @@ export function findUnboundContainerPorts(
   projects: ProjectMeta[],
   containers: DockerContainerInfo[],
 ): UnboundContainerPort[] {
-  const usedPorts = new Set<number>([80, 443, 22, 3000, 5432, 6379, 3306, 27017]);
+  const usedPorts = new Set<number>([80, 443, 22, 3000, 3100, 5432, 6379, 3306, 27017]);
   for (const p of projects) {
     if (p.upstream) {
       try {
@@ -682,6 +782,7 @@ export function findUnboundContainerPorts(
 
   const unbound: UnboundContainerPort[] = [];
   for (const c of containers) {
+    if (c.name === 'orbital-station') continue;
     if (c.state && c.state !== 'running') continue;
     for (const m of parsePublishedPortMap(c.ports)) {
       if (!usedPorts.has(m.hostPort)) {
@@ -728,23 +829,47 @@ export async function scanServerProjects(
   const { stdout: nginxDump } = await execOnServer(dumpCmd, cfg, 20_000);
   const parsed = parseNginxDumpForBaseDomain(nginxDump, baseDomain);
 
-  // 额外检查 Caddyfile（兼容部分项目挂在 Caddy 下的情况）
+  // 额外检查 Caddyfile（支持嵌套花括号块，如 handle @gateway { reverse_proxy ... }）
   const { stdout: caddyDump } = await execOnServer(
-    'cat /etc/caddy/Caddyfile 2>/dev/null || sudo -n cat /etc/caddy/Caddyfile 2>/dev/null || true',
+    'cat /etc/caddy/Caddyfile /etc/caddy/zzg-sites/*.caddy 2>/dev/null || sudo -n cat /etc/caddy/Caddyfile /etc/caddy/zzg-sites/*.caddy 2>/dev/null || true',
     cfg,
     8_000,
   );
   if (caddyDump.trim()) {
     const suffix = `.${baseDomain.toLowerCase()}`;
-    const caddyRe = /([a-z0-9-]+(?:\.[a-z0-9-]+)+)\s*\{([^}]*)\}/gi;
-    let cm: RegExpExecArray | null;
-    while ((cm = caddyRe.exec(caddyDump)) !== null) {
-      const host = cm[1].toLowerCase();
+    const cleanedCaddy = caddyDump
+      .split(/\r?\n/)
+      .filter((l) => !l.trim().startsWith('#'))
+      .join('\n');
+
+    const headRe = /(?:https?:\/\/)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d+)?\s*\{/gi;
+    let hm: RegExpExecArray | null;
+    while ((hm = headRe.exec(cleanedCaddy)) !== null) {
+      const host = hm[1].toLowerCase();
+      const braceStart = cleanedCaddy.indexOf('{', hm.index);
+      if (braceStart === -1) continue;
+      let depth = 0;
+      let endIdx = -1;
+      for (let i = braceStart; i < cleanedCaddy.length; i++) {
+        if (cleanedCaddy[i] === '{') depth++;
+        else if (cleanedCaddy[i] === '}') {
+          depth--;
+          if (depth === 0) {
+            endIdx = i + 1;
+            break;
+          }
+        }
+      }
+      if (endIdx === -1) continue;
+      const fullBlock = cleanedCaddy.slice(hm.index, endIdx);
+      const body = cleanedCaddy.slice(braceStart + 1, endIdx - 1);
+      headRe.lastIndex = endIdx;
+
       if (host !== baseDomain.toLowerCase() && !host.endsWith(suffix)) continue;
       if (parsed.sites.some((s) => s.domain === host)) continue;
-      const body = cm[2];
-      const rp = body.match(/reverse_proxy\s+([^\s\n]+)/);
-      const rt = body.match(/root\s+\*\s+([^\s\n]+)/);
+
+      const rp = body.match(/\breverse_proxy\s+([^\s\n{}]+)/);
+      const rt = body.match(/\broot\s+\*\s+([^\s\n{}]+)/);
       const isRoot = host === baseDomain.toLowerCase();
       const sub = isRoot ? '' : host.slice(0, -suffix.length);
       parsed.sites.push({
@@ -760,7 +885,7 @@ export async function scanServerProjects(
         staticRoot: rt?.[1],
         configFile: '/etc/caddy/Caddyfile',
         managedByStation: false,
-        rawBlock: cm[0],
+        rawBlock: fullBlock,
       });
     }
   }
@@ -924,6 +1049,20 @@ export async function getServerContainerLogs(
   if (!/^[a-zA-Z0-9_.-]+$/.test(containerName)) {
     throw new Error('容器名称格式不合法');
   }
+  const cfg = loadServerConnection();
+  if (cfg.mode === 'local' && process.platform === 'linux' && fs.existsSync(DOCKER_SOCK)) {
+    try {
+      const res = await dockerSocketRequest(
+        'GET',
+        `/containers/${encodeURIComponent(containerName)}/logs?stdout=1&stderr=1&tail=${Number(tail) || 120}`,
+      );
+      if (res.statusCode === 200) {
+        return stripDockerMultiplexHeaders(res.body) || '（暂无日志输出）';
+      }
+    } catch {
+      /* fallback to shell */
+    }
+  }
   const res = await execOnServer(
     `docker logs --tail ${Number(tail) || 120} '${containerName}' 2>&1 || sudo -n docker logs --tail ${Number(tail) || 120} '${containerName}' 2>&1`,
   );
@@ -933,6 +1072,18 @@ export async function getServerContainerLogs(
 export async function restartServerContainer(containerName: string): Promise<void> {
   if (!/^[a-zA-Z0-9_.-]+$/.test(containerName)) {
     throw new Error('容器名称格式不合法');
+  }
+  const cfg = loadServerConnection();
+  if (cfg.mode === 'local' && process.platform === 'linux' && fs.existsSync(DOCKER_SOCK)) {
+    const sockRes = await dockerSocketRequest(
+      'POST',
+      `/containers/${encodeURIComponent(containerName)}/restart?t=10`,
+      25_000,
+    );
+    if (sockRes.statusCode === 204 || sockRes.statusCode === 200) {
+      invalidateServerCache();
+      return;
+    }
   }
   const res = await execOnServer(
     `docker restart '${containerName}' 2>&1 || sudo -n docker restart '${containerName}' 2>&1`,
