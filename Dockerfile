@@ -24,7 +24,7 @@ ENV NODE_ENV=production \
 RUN groupadd -g 1001 nodejs \
     && useradd -u 1001 -g nodejs -s /bin/sh -m nextjs \
     && mkdir -p /app/nginx-sites \
-    && chown -R nextjs:nodejs /app/nginx-sites
+    && chown -R nextjs:nodejs /app
 
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
