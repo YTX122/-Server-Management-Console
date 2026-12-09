@@ -1,0 +1,41 @@
+{
+  "station": {
+    "name": "易同学项目空间站",
+    "subtitle": "zzg.zhili-edu.com 域名与服务器项目统一管理平台",
+    "version": "v3.0",
+    "commander": "管理员",
+    "baseDomain": "zzg.zhili-edu.com",
+    "sslCert": "/etc/nginx/ssl/zzg.zhili-edu.com/fullchain.pem",
+    "sslKey": "/etc/nginx/ssl/zzg.zhili-edu.com/privkey.pem"
+  },
+  "projects": [
+    {
+      "id": "shipin",
+      "name": "视频项目 (ShiPin)",
+      "via": "shipin",
+      "url": "https://shipin.zzg.zhili-edu.com",
+      "subdomain": "shipin",
+      "mode": "external",
+      "managedByStation": false,
+      "enabled": true,
+      "icon": "video",
+      "note": "连接服务器后将自动补全其 Nginx 转发端口与关联 Docker 容器",
+      "serverConfigFile": "/etc/caddy/Caddyfile",
+      "source": "server-nginx"
+    },
+    {
+      "id": "station-core",
+      "name": "空间站主域名入口",
+      "via": "zzg.zhili-edu.com",
+      "url": "https://zzg.zhili-edu.com",
+      "mode": "external",
+      "managedByStation": false,
+      "enabled": true,
+      "hub": true,
+      "icon": "gateway",
+      "note": "主域名控制台入口",
+      "serverConfigFile": "/etc/caddy/Caddyfile",
+      "source": "server-nginx"
+    }
+  ]
+}

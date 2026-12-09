@@ -1,0 +1,26 @@
+services:
+  orbital-station:
+    build: .
+    image: orbital-station:latest
+    container_name: orbital-station
+    restart: unless-stopped
+    environment:
+      - STATION_PASSWORD=${STATION_PASSWORD:?请先在 .env 中设置控制台口令 STATION_PASSWORD}
+      - BASE_DOMAIN=${BASE_DOMAIN:-zzg.zhili-edu.com}
+      # 生产服务器上线后将 DEMO 改为 0，开启真实 HTTP + TLS 证书探活
+      - DEMO=${DEMO:-0}
+      - NGINX_SITES_DIR=/app/nginx-sites
+      - TZ=Asia/Shanghai
+    volumes:
+      # 可读写挂载项目清单，网页上新建/编辑舱室自动持久化
+      - ./projects.json:/app/projects.json
+      # 挂载到宿主机的 Nginx 子配置目录（配合 deploy/install-nginx-watcher.sh 自动 reload）
+      - ${HOST_NGINX_SITES_DIR:-/etc/nginx/zzg-sites}:/app/nginx-sites
+    ports:
+      # 仅绑定本机回环地址，由宿主机 Nginx 反向代理对外暴露 https://zzg.zhili-edu.com
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
